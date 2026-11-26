@@ -274,7 +274,7 @@ void bubbleUniverse()
 
         for (int i = 0; i < CURVECOUNT; i += CURVESTEP)
         {
-            uint32_t col = i & 0xF0;
+            uint32_t col = (i & 0xF0) - 1;
             uint32_t x = 0, y = 0;
             uint32_t* sinAng1Start = sinTable + ang1Start;
             uint32_t* sinAng2Start = sinTable + ang2Start;
@@ -292,11 +292,11 @@ void bubbleUniverse()
 
 #define DECJ    "decl %[j] \n"
 #define PIX     "movb %b[col], (%%eax) \n"
-#define INCCOL  "leal 1(%[col]), %[col] \n"
+#define INCCOL  "incl %[col] \n"
 
-#define JLOOP1  JLOOP("","")
+#define JLOOP1  JLOOP(INCCOL,"")
 #define JLOOP2  JLOOP(PIX,"")
-#define JLOOP3  JLOOP(PIX,DECJ PIX INCCOL)
+#define JLOOP3  JLOOP(PIX,DECJ PIX)
 
             asm volatile (
                 "1: \n"

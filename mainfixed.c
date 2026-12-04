@@ -52,7 +52,6 @@
 int32_t sinTable[SINTABLEENTRIES+SINTABLEMAXVAL*4] __attribute__((aligned(16)));
 int32_t scaleXTable[SCALETABLEENTRIES] __attribute__((aligned(16)));
 int32_t scaleYTable[SCALETABLEENTRIES] __attribute__((aligned(16)));
-uint32_t lineAddresses[SCREENHEIGHT] __attribute__((aligned(16)));
 uint8_t backBuffer[SCREENBUFFERSIZE*2+1] __attribute__((aligned(16)));
 uint8_t* screenBuffer;
 
@@ -76,7 +75,7 @@ uint8_t inb(uint16_t port) {
 
 void vsync(void) { while (inb(0x3DA) & 0x08) {} while (!(inb(0x3DA) & 0x08)) {} }
 
-void clearBuffer(void* buffer, uint32_t value, uint32_t dwordCount) { __asm__ volatile ("rep stosl" : "+D"(buffer), "+c"(dwordCount) : "a"(value) : "memory"); }
+void* clearBuffer(void* buffer, uint32_t value, uint32_t dwordCount) { __asm__ volatile ("rep stosl" : "+D"(buffer), "+c"(dwordCount) : "a"(value) : "memory"); return buffer; }
 void copyBuffer(void* src, void* dst, uint32_t dwordCount) { __asm__ volatile ("rep movsl" : "+D"(dst), "+S"(src),"+c"(dwordCount) : : "memory"); }
 void setPaletteEntry(uint8_t i, uint8_t r, uint8_t g, uint8_t b) { outb(0x3C8, i); outb(0x3C9, r); outb(0x3C9, g); outb(0x3C9, b); }
 
@@ -99,16 +98,16 @@ void expandSinTable()
     copyBuffer(sinTable + SINTABLEMAXVAL, sinTable + SINTABLEENTRIES + SINTABLEMAXVAL, SINTABLEMAXVAL*3);
 }
 
-//__attribute__((optimize("unroll-all-loops")))
 #define likely(x)   __builtin_expect(!!(x), 1)
 #define unlikely(x) __builtin_expect(!!(x), 0)
-#define MOVEBLOCK(OFFSET) val = *(src+OFFSET); if (unlikely(val)) { if (unlikely(val == DIRTY)) { *(dst+OFFSET) = 0; *(src+OFFSET) = 0; } else { *(dst+OFFSET) = val; *(src+OFFSET) = DIRTY; } }
+#define OPTIMIZER_HIDE_VAR(var) __asm__ ("" : "=r" (var) : "0" (var)) // Used here to force the compiler to emmit the orl instruction instead of a movl + testl
+#define MOVEBLOCK(OFFSET) val |= *(src+OFFSET); if (unlikely(val)) { if (unlikely(val == DIRTY)) { *(dst+OFFSET) = 0; *(src+OFFSET) = 0; } else { *(dst+OFFSET) = val; *(src+OFFSET) = DIRTY; } val = 0; OPTIMIZER_HIDE_VAR(val); }
 void moveScreenBuffer()
 {
     uint32_t* src = (uint32_t*)backBuffer;
     uint32_t* end = src + SCREENBUFFERSIZE/4;
     uint32_t* dst = (uint32_t*)screenBuffer;
-    uint32_t val;
+    uint32_t val = 0;
 
     for (; src < end; src += 16, dst += 16)
     {
@@ -119,7 +118,6 @@ void moveScreenBuffer()
     }
 }
 
-__attribute__((optimize("unroll-all-loops")))
 void calcScaleTables(int32_t smX, int32_t smY, int32_t xOff, int32_t yOff)
 {
     int32_t start = (SINTABLEMAXVAL * 2) - xOff / smX;
@@ -130,12 +128,13 @@ void calcScaleTables(int32_t smX, int32_t smY, int32_t xOff, int32_t yOff)
 
     clearBuffer(scaleXTable, SCREENBUFFERSIZE, start);
 
-    int64_t val = (int64_t)(xOff - smX * (SINTABLEMAXVAL * 2 - start)) << (32 - SINTABLEPOWER);
-    int64_t step = (int64_t)smX << (32 - SINTABLEPOWER);
+    int64_t val64 = (int64_t)(xOff - smX * (SINTABLEMAXVAL * 2 - start)) << (32 - SINTABLEPOWER);
+    int64_t step64 = (int64_t)smX << (32 - SINTABLEPOWER);
+    #pragma GCC unroll 8
     for (int32_t* ptr = scaleXTable + start; ptr < scaleXTable + end; ++ptr)
     {
-        *ptr = val >> 32;
-        val += step;
+        *ptr = val64 >> 32;
+        val64 += step64;
     }
 
     clearBuffer(scaleXTable + end, SCREENBUFFERSIZE, SCALETABLEENTRIES - end);
@@ -148,12 +147,44 @@ void calcScaleTables(int32_t smX, int32_t smY, int32_t xOff, int32_t yOff)
 
     clearBuffer(scaleYTable, (uint32_t)backBuffer + SCREENBUFFERSIZE, start);
 
-    val = (int64_t)(yOff - smY * (SINTABLEMAXVAL * 2 - start)) << (32 - SINTABLEPOWER);
-    step = (int64_t)smY << (32 - SINTABLEPOWER);
-    for (int32_t* ptr = scaleYTable + start; ptr < scaleYTable + end; ++ptr)
+    int64_t stepsPerBucket64 = (((int64_t)SINTABLEENTRIES)<<32) / smY;
+    int32_t stepsPerBucketInt = stepsPerBucket64 >> 32;
+    int32_t stepsPerBucketFrac = stepsPerBucket64 & 0xFFFFFFFF;
+    int32_t* ptr = scaleYTable + start;
+    int32_t* endPtr = scaleYTable + end;
+    int32_t* safeEndPtr = endPtr - stepsPerBucketInt;
+    int32_t val = (yOff - smY * (SINTABLEMAXVAL * 2 - start));
+    uint8_t* lineAddress = backBuffer + (val >> SINTABLEPOWER) * SCREENWIDTH;
+    int32_t bucketLeft = SINTABLEENTRIES - (val & (SINTABLEENTRIES-1));
+    int64_t stepsLeft64 = (((int64_t)(bucketLeft + smY - 1))<<32) / smY;
+    int32_t stepsLeftInt = stepsLeft64 >> 32;
+    if (stepsLeftInt > end - start) stepsLeftInt = end - start;
+    ptr = clearBuffer(ptr, (uint32_t)lineAddress, stepsLeftInt);
+
+    int32_t writeCount = 0;
+    int32_t fracTotal = stepsLeft64 & 0xFFFFFFFF;
+
+    asm volatile (
+        "cmpl %[safeEndPtr], %[ptr] \n"
+        "jnb 3f \n"
+        "1: \n"
+        "addl %[screenwidth], %[lineAddress] \n"
+        "addl %[stepsPerBucketFrac], %[fracTotal] \n"
+        "adcl %[stepsPerBucketInt], %[writeCount] \n"
+        "rep stosl \n" // After call writeCount is zero
+        "cmpl %[safeEndPtr], %[ptr] \n"
+        "jb 1b \n"
+        "3: \n"
+
+        : [ptr]"+D"(ptr), [lineAddress]"+a"(lineAddress), [writeCount]"+c"(writeCount), [fracTotal]"+r"(fracTotal)
+        : [screenwidth]"i"(SCREENWIDTH), [safeEndPtr]"r"(safeEndPtr), [stepsPerBucketInt]"r"(stepsPerBucketInt), [stepsPerBucketFrac]"r"(stepsPerBucketFrac)
+        : "memory", "cc"
+    );
+
+    if (ptr < endPtr)
     {
-        *ptr = lineAddresses[val >> 32];
-        val += step;
+        lineAddress += SCREENWIDTH;
+        ptr = clearBuffer(ptr, (uint32_t)lineAddress, endPtr - ptr);
     }
 
     clearBuffer(scaleYTable + end, (uint32_t)backBuffer + SCREENBUFFERSIZE, SCALETABLEENTRIES - end);
@@ -230,14 +261,6 @@ void credits()
         for (int j = 0; j < padding; ++j) { printChar(' '); }
         for (int j = 0; j < strlen(lines[i]); ++j) { printChar(lines[i][j]); }
         printChar('\r'); printChar('\n');
-    }
-}
-
-void calcLineAddresses()
-{
-    for (int i = 0; i < SCREENHEIGHT; ++i)
-    {
-        lineAddresses[i] = (uint32_t)backBuffer + i * SCREENWIDTH;
     }
 }
 
@@ -351,7 +374,6 @@ int main()
 
     setPalette();
     expandSinTable();
-    calcLineAddresses();
 
     bubbleUniverse();
     // Restore text mode

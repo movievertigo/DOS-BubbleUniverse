@@ -50,9 +50,9 @@
 #define STRINGIZE(s) STRINGIZE_INTERNAL(s)
 
 int32_t sinTable[SINTABLEENTRIES+SINTABLEMAXVAL*4] __attribute__((aligned(16)));
-int32_t scaleXTable[SCALETABLEENTRIES] __attribute__((aligned(16)));
-int32_t scaleYTable[SCALETABLEENTRIES] __attribute__((aligned(16)));
-uint8_t backBuffer[SCREENBUFFERSIZE*2+1] __attribute__((aligned(16)));
+int16_t scaleXTable[SCALETABLEENTRIES] __attribute__((aligned(16)));
+int16_t scaleYTable[SCALETABLEENTRIES] __attribute__((aligned(16)));
+uint8_t backBuffer[65536] __attribute__((aligned(16)));
 uint8_t* screenBuffer;
 
 
@@ -76,6 +76,7 @@ uint8_t inb(uint16_t port) {
 void vsync(void) { while (inb(0x3DA) & 0x08) {} while (!(inb(0x3DA) & 0x08)) {} }
 
 void* clearBuffer(void* buffer, uint32_t value, uint32_t dwordCount) { __asm__ volatile ("rep stosl" : "+D"(buffer), "+c"(dwordCount) : "a"(value) : "memory"); return buffer; }
+void* clearBuffer16(void* buffer, uint16_t value, uint32_t wordCount) { __asm__ volatile ("rep stosw" : "+D"(buffer), "+c"(wordCount) : "a"(value) : "memory"); return buffer; }
 void copyBuffer(void* src, void* dst, uint32_t dwordCount) { __asm__ volatile ("rep movsl" : "+D"(dst), "+S"(src),"+c"(dwordCount) : : "memory"); }
 void setPaletteEntry(uint8_t i, uint8_t r, uint8_t g, uint8_t b) { outb(0x3C8, i); outb(0x3C9, r); outb(0x3C9, g); outb(0x3C9, b); }
 
@@ -83,8 +84,8 @@ void expandSinTable()
 {
     for (int i = 0; i < SINTABLEENTRIES/4; ++i)
     {
-        sinTable[i] = sinTable[SINTABLEENTRIES/2 - i - 1] = (SINTABLEMAXVAL + compactsintable[i]) * 4;
-        sinTable[SINTABLEENTRIES/2 + i] = sinTable[SINTABLEENTRIES - i - 1] = (SINTABLEMAXVAL - compactsintable[i]) * 4;
+        sinTable[i] = sinTable[SINTABLEENTRIES/2 - i - 1] = (SINTABLEMAXVAL + compactsintable[i]) * 2;
+        sinTable[SINTABLEENTRIES/2 + i] = sinTable[SINTABLEENTRIES - i - 1] = (SINTABLEMAXVAL - compactsintable[i]) * 2;
     }
     for (int i = 0; i < SINTABLEENTRIES; ++i)
     {
@@ -126,18 +127,18 @@ void calcScaleTables(int32_t smX, int32_t smY, int32_t xOff, int32_t yOff)
     start = start < 0 ? 0 : (start > SCALETABLEENTRIES ? SCALETABLEENTRIES : start);
     end = end < 0 ? 0 : (end > SCALETABLEENTRIES ? SCALETABLEENTRIES : end);
 
-    clearBuffer(scaleXTable, SCREENBUFFERSIZE, start);
+    clearBuffer16(scaleXTable, SCREENBUFFERSIZE, start);
 
     int64_t val64 = (int64_t)(xOff - smX * (SINTABLEMAXVAL * 2 - start)) << (32 - SINTABLEPOWER);
     int64_t step64 = (int64_t)smX << (32 - SINTABLEPOWER);
-    #pragma GCC unroll 8
-    for (int32_t* ptr = scaleXTable + start; ptr < scaleXTable + end; ++ptr)
+    #pragma GCC unroll 32
+    for (int16_t* ptr = scaleXTable + start; ptr < scaleXTable + end; ++ptr)
     {
         *ptr = val64 >> 32;
         val64 += step64;
     }
 
-    clearBuffer(scaleXTable + end, SCREENBUFFERSIZE, SCALETABLEENTRIES - end);
+    clearBuffer16(scaleXTable + end, SCREENBUFFERSIZE, SCALETABLEENTRIES - end);
 
     start = (SINTABLEMAXVAL * 2) - yOff / smY;
     end = start + (SCREENHEIGHT << SINTABLEPOWER) / smY;
@@ -145,21 +146,21 @@ void calcScaleTables(int32_t smX, int32_t smY, int32_t xOff, int32_t yOff)
     start = start < 0 ? 0 : (start > SCALETABLEENTRIES ? SCALETABLEENTRIES : start);
     end = end < 0 ? 0 : (end > SCALETABLEENTRIES ? SCALETABLEENTRIES : end);
 
-    clearBuffer(scaleYTable, (uint32_t)backBuffer + SCREENBUFFERSIZE, start);
+    clearBuffer16(scaleYTable, SCREENBUFFERSIZE, start);
 
     int64_t stepsPerBucket64 = (((int64_t)SINTABLEENTRIES)<<32) / smY;
     int32_t stepsPerBucketInt = stepsPerBucket64 >> 32;
     int32_t stepsPerBucketFrac = stepsPerBucket64 & 0xFFFFFFFF;
-    int32_t* ptr = scaleYTable + start;
-    int32_t* endPtr = scaleYTable + end;
-    int32_t* safeEndPtr = endPtr - stepsPerBucketInt;
+    int16_t* ptr = scaleYTable + start;
+    int16_t* endPtr = scaleYTable + end;
+    int16_t* safeEndPtr = endPtr - stepsPerBucketInt;
     int32_t val = (yOff - smY * (SINTABLEMAXVAL * 2 - start));
-    uint8_t* lineAddress = backBuffer + (val >> SINTABLEPOWER) * SCREENWIDTH;
+    int32_t lineOffset = (val >> SINTABLEPOWER) * SCREENWIDTH;
     int32_t bucketLeft = SINTABLEENTRIES - (val & (SINTABLEENTRIES-1));
     int64_t stepsLeft64 = (((int64_t)(bucketLeft + smY - 1))<<32) / smY;
     int32_t stepsLeftInt = stepsLeft64 >> 32;
     if (stepsLeftInt > end - start) stepsLeftInt = end - start;
-    ptr = clearBuffer(ptr, (uint32_t)lineAddress, stepsLeftInt);
+    ptr = clearBuffer16(ptr, lineOffset, stepsLeftInt);
 
     int32_t writeCount = 0;
     int32_t fracTotal = stepsLeft64 & 0xFFFFFFFF;
@@ -168,26 +169,26 @@ void calcScaleTables(int32_t smX, int32_t smY, int32_t xOff, int32_t yOff)
         "cmpl %[safeEndPtr], %[ptr] \n"
         "jnb 3f \n"
         "1: \n"
-        "addl %[screenwidth], %[lineAddress] \n"
+        "addl %[screenwidth], %[lineOffset] \n"
         "addl %[stepsPerBucketFrac], %[fracTotal] \n"
         "adcl %[stepsPerBucketInt], %[writeCount] \n"
-        "rep stosl \n" // After call writeCount is zero
+        "rep stosw \n" // After call writeCount is zero
         "cmpl %[safeEndPtr], %[ptr] \n"
         "jb 1b \n"
         "3: \n"
 
-        : [ptr]"+D"(ptr), [lineAddress]"+a"(lineAddress), [writeCount]"+c"(writeCount), [fracTotal]"+r"(fracTotal)
+        : [ptr]"+D"(ptr), [lineOffset]"+a"(lineOffset), [writeCount]"+c"(writeCount), [fracTotal]"+r"(fracTotal)
         : [screenwidth]"i"(SCREENWIDTH), [safeEndPtr]"r"(safeEndPtr), [stepsPerBucketInt]"r"(stepsPerBucketInt), [stepsPerBucketFrac]"r"(stepsPerBucketFrac)
         : "memory", "cc"
     );
 
     if (ptr < endPtr)
     {
-        lineAddress += SCREENWIDTH;
-        ptr = clearBuffer(ptr, (uint32_t)lineAddress, endPtr - ptr);
+        lineOffset += SCREENWIDTH;
+        ptr = clearBuffer16(ptr, lineOffset, endPtr - ptr);
     }
 
-    clearBuffer(scaleYTable + end, (uint32_t)backBuffer + SCREENBUFFERSIZE, SCALETABLEENTRIES - end);
+    clearBuffer16(scaleYTable + end, SCREENBUFFERSIZE, SCALETABLEENTRIES - end);
 }
 
 void setPalette()
@@ -298,23 +299,25 @@ void bubbleUniverse()
         for (int i = 0; i < CURVECOUNT; i += CURVESTEP)
         {
             uint32_t col = (i & 0xF0) - 1;
-            uint32_t x = 0, y = 0;
+            uint32_t x = 0, y = 0, pos = 0;
             uint32_t* sinAng1Start = sinTable + ang1Start;
             uint32_t* sinAng2Start = sinTable + ang2Start;
             uint32_t j = ITERATIONS >> 4;
 
 #define JLOOP(PIXA,PIXB) \
-                "movl (%[sinAng2Start], %[y]), %[y] \n" \
+                "movl (%[sinAng2Start], %[y], 2), %[y] \n" \
                 PIXA \
-                "addl (%[sinAng1Start], %[x]), %[y] \n" \
+                "addl (%[sinAng1Start], %[x], 2), %[y] \n" \
                 "movw %w[y], %w[x] \n" \
                 "shrl $16, %[y] \n" \
-                "movl %c[scaleXTable](%[x]), %%eax \n" \
-                "addl %c[scaleYTable](%[y]), %%eax \n" \
+                "movw %c[scaleXTable](%[x]), %w[pos] \n" \
+                "addw %c[scaleYTable](%[y]), %w[pos] \n" \
                 PIXB
 
 #define DECJ    "decl %[j] \n"
-#define PIX     "movb %b[col], (%%eax) \n"
+#define PIX     "jc 2f \n" \
+                "movb %b[col], %c[backBuffer](%[pos]) \n" \
+                "2: \n"
 #define INCCOL  "incl %[col] \n"
 
 #define JLOOP1  JLOOP(INCCOL,"")
@@ -328,10 +331,10 @@ void bubbleUniverse()
 
                 "jnz 1b \n"
 
-                : [x]"+c"(x), [y]"+d"(y), [col]"+b"(col), [j]"+r"(j)
+                : [x]"+r"(x), [y]"+r"(y), [col]"+b"(col), [j]"+r"(j), [pos]"+r"(pos)
                 : [sinAng1Start]"S"(sinAng1Start), [sinAng2Start]"D"(sinAng2Start),
-                  [scaleXTable]"i"(scaleXTable), [scaleYTable]"i"(scaleYTable)
-                : "memory", "cc", "eax"
+                  [scaleXTable]"i"(scaleXTable), [scaleYTable]"i"(scaleYTable), [backBuffer]"i"(backBuffer)
+                : "memory", "cc"
             );
 
             ang1Start = (ang1Start + ANG1INC) & (SINTABLEENTRIES - 1);

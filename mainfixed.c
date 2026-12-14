@@ -93,10 +93,10 @@ void expandSinTable()
     }
     for (int i = SINTABLEENTRIES-1; i >= 0; --i)
     {
-        sinTable[i + SINTABLEMAXVAL] = sinTable[i];
+        sinTable[i + SINTABLEMAXVAL*2] = sinTable[i];
     }
-    copyBuffer(sinTable + SINTABLEENTRIES, sinTable, SINTABLEMAXVAL);
-    copyBuffer(sinTable + SINTABLEMAXVAL, sinTable + SINTABLEENTRIES + SINTABLEMAXVAL, SINTABLEMAXVAL*3);
+    copyBuffer(sinTable + SINTABLEENTRIES, sinTable, SINTABLEMAXVAL*2);
+    copyBuffer(sinTable + SINTABLEMAXVAL*2, sinTable + SINTABLEENTRIES + SINTABLEMAXVAL*2, SINTABLEMAXVAL*2);
 }
 
 #define likely(x)   __builtin_expect(!!(x), 1)
@@ -299,7 +299,7 @@ void bubbleUniverse()
         for (int i = 0; i < CURVECOUNT; i += CURVESTEP)
         {
             uint32_t col = (i & 0xF0) - 1;
-            uint32_t x = 0, y = 0, pos = 0;
+            uint32_t x = SINTABLEMAXVAL*4, y = SINTABLEMAXVAL*4, pos = 0;
             uint32_t* sinAng1Start = sinTable + ang1Start;
             uint32_t* sinAng2Start = sinTable + ang2Start;
             uint32_t j = ITERATIONS >> 4;
